@@ -86,7 +86,9 @@ contract TimeLockMerkleDropH11OddTailTest is DropFixture {
     }
 
     function testFuzz_lastLeafProofHasOneSiblingPerSetBitOfLastIndex(uint256 rawSize, bytes32 salt) public {
-        uint256 size = bound(rawSize, 1, 129);
+        // A one-leaf tree has an empty proof, which claim refuses; it is tested on its own in
+        // test_singleLeafTreeCannotBeClaimed.
+        uint256 size = bound(rawSize, 2, 129);
         bytes32[] memory tree = _tree(size, salt);
         bytes32[] memory proof = OddTailMerkle.proof(tree, size - 1);
         // The last index's binary expansion identifies levels with a left sibling. Missing

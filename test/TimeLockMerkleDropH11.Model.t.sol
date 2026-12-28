@@ -3,6 +3,8 @@ pragma solidity 0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH11} from "src/TimeLockMerkleDropH11.sol";
+import {DropFixture} from "./utils/DropFixture.sol";
+import {OddTailMerkle} from "./utils/OddTailMerkle.sol";
 
 contract ModelRejectingRecipient {
     receive() external payable {
@@ -10,18 +12,18 @@ contract ModelRejectingRecipient {
     }
 }
 
-/// @notice An independent history of calls against the unmodified deployed vault.
-/// @dev Expected claim state is never populated by reading isClaimed/claimRecord. Call failures
+/// @notice An independent history of calls against one vault and the leaves of its tree.
+/// @dev Expected claim state is never populated by reading isClaimed/isLeafUsed/claimRecord. Call failures
 /// are checked for exact reasons, including unexpected reverts on otherwise eligible calls.
 /// Sticky failures survive fail_on_revert=false: a handler never asserts and loses the evidence.
-contract ProductionDropModel is Test {
+contract DropModel is Test {
     uint256 public constant OPEN = 1_798_689_600;
     uint256 public constant CLOSE = 1_798_776_000;
     uint256 public constant INDEX_COUNT = 16;
-    bytes32 public constant ROOT = 0xf75b3251e8ff9ec54892e1ad8b7e55ee0d4a084c62b66999cd003db3fac6101a;
 
     struct ExpectedRecord {
         bool used;
+        bytes32 leaf;
         address claimant;
         uint64 claimedAt;
     }
@@ -31,7 +33,9 @@ contract ProductionDropModel is Test {
     address payable public immutable refusing;
     address[3] public actors;
     address payable[3] public recipients;
-    mapping(uint256 slot => ExpectedRecord record) public expected;
+    mapping(uint256 slot => ExpectedRecord record) private expected;
+    bytes32[] private leaves;
+    mapping(bytes32 leaf => bool used) private leafSpent;
 
     uint256 public clock;
     uint256 public deposited;
@@ -43,8 +47,9 @@ contract ProductionDropModel is Test {
     mapping(bytes4 selector => uint256 count) public rejected;
     bytes32 public failure;
 
-    constructor(TimeLockMerkleDropH11 vault_, uint256 start) {
+    constructor(TimeLockMerkleDropH11 vault_, bytes32[] memory leaves_, uint256 start) {
         vault = vault_;
+        leaves = leaves_;
         sweepOwner = vault_.owner();
         refusing = payable(address(new ModelRejectingRecipient()));
         clock = start;
@@ -89,34 +94,62 @@ contract ProductionDropModel is Test {
         vm.warp(clock);
     }
 
-    function claimValid(uint256 slot, uint256 actor) external {
-        _claim(slot % INDEX_COUNT, actor % 3, true);
+    /// @dev The whole expected history in one call: a campaign reads it after every action.
+    function history()
+        external
+        view
+        returns (uint256[] memory indexes, ExpectedRecord[] memory records, bytes32[] memory tree, bool[] memory spent)
+    {
+        indexes = new uint256[](INDEX_COUNT);
+        records = new ExpectedRecord[](INDEX_COUNT);
+        for (uint256 slot; slot < INDEX_COUNT; ++slot) {
+            indexes[slot] = indexAt(slot);
+            records[slot] = expected[slot];
+        }
+        tree = leaves;
+        spent = new bool[](tree.length);
+        for (uint256 i; i < tree.length; ++i) {
+            spent[i] = leafSpent[tree[i]];
+        }
     }
 
-    function claimInvalid(uint256 slot, uint256 actor) external {
-        _claim(slot % INDEX_COUNT, actor % 3, false);
+    /// @dev A tree leaf with its own proof. It is eligible once, at one unclaimed index.
+    function claimValid(uint256 slot, uint256 pick, uint256 actor) external {
+        pick %= leaves.length;
+        _claim(slot % INDEX_COUNT, actor % 3, leaves[pick], OddTailMerkle.proof(leaves, pick), true);
     }
 
-    function _claim(uint256 slot, uint256 actor, bool valid) private {
+    /// @dev Never eligible: a foreign leaf, the root alone, a leaf without its proof, or a leaf
+    /// with its neighbour's proof.
+    function claimInvalid(uint256 slot, uint256 pick, uint256 actor, uint256 mode) external {
+        pick %= leaves.length;
+        mode %= 4;
+        bytes32 leaf = mode == 0 ? keccak256("stranger") : mode == 1 ? OddTailMerkle.root(leaves) : leaves[pick];
+        bytes32[] memory proof;
+        if (mode == 0) proof = OddTailMerkle.proof(leaves, pick);
+        if (mode == 3) proof = OddTailMerkle.proof(leaves, (pick + 1) % leaves.length);
+        _claim(slot % INDEX_COUNT, actor % 3, leaf, proof, false);
+    }
+
+    function _claim(uint256 slot, uint256 actor, bytes32 leaf, bytes32[] memory proof, bool valid) private {
         vm.warp(clock);
-        ExpectedRecord memory prior = expected[slot];
         bytes4 error;
         if (clock < OPEN) error = TimeLockMerkleDropH11.NotYetUnlocked.selector;
         else if (clock >= CLOSE) error = TimeLockMerkleDropH11.DropExpired.selector;
-        else if (prior.used) error = TimeLockMerkleDropH11.AlreadyClaimed.selector;
+        else if (expected[slot].used) error = TimeLockMerkleDropH11.AlreadyClaimed.selector;
+        else if (leafSpent[leaf]) error = TimeLockMerkleDropH11.LeafAlreadyUsed.selector;
         else if (!valid) error = TimeLockMerkleDropH11.InvalidProof.selector;
 
-        bytes32 leaf = valid ? ROOT : bytes32(0);
         uint256 balance = address(vault).balance;
         uint256 callerBalance = actors[actor].balance;
         vm.prank(actors[actor]);
-        (bool ok, bytes memory result) =
-            address(vault).call(abi.encodeCall(vault.claim, (indexAt(slot), leaf, new bytes32[](0))));
+        (bool ok, bytes memory result) = address(vault).call(abi.encodeCall(vault.claim, (indexAt(slot), leaf, proof)));
         _outcome(ok, result, error);
         _check(address(vault).balance == balance, "claim changed custody");
         _check(actors[actor].balance == callerBalance, "claim charged/paid caller");
         if (ok && error == bytes4(0)) {
-            expected[slot] = ExpectedRecord(true, actors[actor], uint64(clock));
+            expected[slot] = ExpectedRecord(true, leaf, actors[actor], uint64(clock));
+            leafSpent[leaf] = true;
             ++successfulClaims;
         }
     }
@@ -195,18 +228,27 @@ contract ProductionDropModel is Test {
 
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 128
-contract TimeLockMerkleDropH11ModelTest is Test {
+contract TimeLockMerkleDropH11ModelTest is DropFixture {
     TimeLockMerkleDropH11 internal vault;
-    ProductionDropModel internal model;
+    DropModel internal model;
     bytes32 private deployedCodehash;
+    bytes32 private expectedRoot;
 
     function setUp() public virtual {
-        _setUp(1_798_689_600 - 1, true);
+        _setUp(1_798_689_600 - 1, true, false);
     }
 
-    function _setUp(uint256 start, bool movingClock) internal {
-        vault = new TimeLockMerkleDropH11();
-        model = new ProductionDropModel(vault, start);
+    /// @param production Use the contract exactly as it ships. Its tree is unknown, so a campaign
+    /// that needs successful claims uses the same bytecode with the root of a nine-leaf tree.
+    function _setUp(uint256 start, bool movingClock, bool production) internal {
+        // Fewer leaves than indexes, so index conflicts and leaf conflicts are both common.
+        bytes32[] memory tree = new bytes32[](9);
+        for (uint256 i; i < tree.length; ++i) {
+            tree[i] = _leafOf(i, _actor(i));
+        }
+        expectedRoot = production ? PRODUCTION_ROOT : OddTailMerkle.root(tree);
+        vault = production ? new TimeLockMerkleDropH11() : _deployWithRoot(expectedRoot);
+        model = new DropModel(vault, tree, start);
         deployedCodehash = address(vault).codehash;
         vm.warp(start);
         bytes4[] memory selectors = new bytes4[](movingClock ? 7 : 6);
@@ -237,23 +279,40 @@ contract TimeLockMerkleDropH11ModelTest is Test {
         if (model.clock() < model.CLOSE()) assertEq(received, 0, "ETH escaped before expiry");
     }
 
-    function invariant_allTrackedRecordsAndUnclaimedBitsMatchHistory() public view {
+    function invariant_allTrackedRecordsLeavesAndUnclaimedBitsMatchHistory() public view {
+        (
+            uint256[] memory indexes,
+            DropModel.ExpectedRecord[] memory records,
+            bytes32[] memory tree,
+            bool[] memory spent
+        ) = model.history();
+        uint256[] memory backed = new uint256[](tree.length);
         uint256 count;
-        for (uint256 slot; slot < model.INDEX_COUNT(); ++slot) {
-            uint256 index = model.indexAt(slot);
-            (bool used, address claimant, uint64 time) = model.expected(slot);
-            assertEq(vault.isClaimed(index), used, "bitmap differs from independent history");
-            (address actualClaimant, bytes32 leaf, uint64 claimedAt) = vault.claimRecord(index);
-            assertEq(actualClaimant, claimant);
-            assertEq(claimedAt, time);
-            assertEq(leaf, used ? model.ROOT() : bytes32(0));
-            if (used) {
-                ++count;
-                assertGe(claimedAt, model.OPEN());
-                assertLt(claimedAt, model.CLOSE());
+        for (uint256 slot; slot < indexes.length; ++slot) {
+            DropModel.ExpectedRecord memory record = records[slot];
+            assertEq(vault.isClaimed(indexes[slot]), record.used, "bitmap differs from independent history");
+            (address claimant, bytes32 leaf, uint64 claimedAt) = vault.claimRecord(indexes[slot]);
+            assertEq(claimant, record.claimant);
+            assertEq(claimedAt, record.claimedAt);
+            assertEq(leaf, record.leaf);
+            if (!record.used) continue;
+            ++count;
+            assertGe(claimedAt, UNLOCK_AT);
+            assertLt(claimedAt, EXPIRES_AT);
+            for (uint256 i; i < tree.length; ++i) {
+                if (tree[i] == leaf) ++backed[i];
             }
         }
+        uint256 used;
+        for (uint256 i; i < tree.length; ++i) {
+            assertEq(vault.isLeafUsed(tree[i]), spent[i], "leaf flag differs from independent history");
+            assertEq(backed[i], spent[i] ? 1 : 0, "a used leaf must back exactly one index");
+            used += backed[i];
+        }
         assertEq(count, model.successfulClaims());
+        assertEq(used, count, "every record must carry a leaf of the tree");
+        assertFalse(vault.isLeafUsed(expectedRoot), "the public root must never be used as a leaf");
+        assertFalse(vault.isLeafUsed(keccak256("stranger")));
     }
 
     function invariant_windowConstantsAndCodeDoNotChange() public view {
@@ -262,7 +321,7 @@ contract TimeLockMerkleDropH11ModelTest is Test {
         assertEq(vault.UNLOCK_AT(), model.OPEN());
         assertEq(vault.EXPIRES_AT(), model.CLOSE());
         assertEq(vault.EXPIRES_AT() - vault.UNLOCK_AT(), 1 days);
-        assertEq(vault.MERKLE_ROOT(), model.ROOT());
+        assertEq(vault.MERKLE_ROOT(), expectedRoot);
         assertEq(vault.owner(), model.sweepOwner());
         assertEq(vault.totalSupply(), 0);
         assertEq(vault.symbol(), "TLMD11");
@@ -271,23 +330,27 @@ contract TimeLockMerkleDropH11ModelTest is Test {
 
     function test_modelExercisesAllErrorsAndSuccessfulTransitions() public {
         // Start independently of the invariant campaign's chosen initial phase.
-        _setUp(1_798_689_600 - 1, true);
-        model.claimValid(0, 0);
+        _setUp(1_798_689_600 - 1, true, false);
+        model.claimValid(0, 0, 0);
         model.sweepAsOwner(0);
         model.sweepAsStranger(0, 0);
         model.deposit(3 ether, 0);
         model.forceDeposit(1 ether);
         model.advanceTime(2, 0); // exact unlock
-        model.claimInvalid(0, 1);
-        model.claimValid(0, 0);
-        model.claimValid(0, 1);
-        model.claimInvalid(0, 2); // AlreadyClaimed must win over InvalidProof.
+        for (uint256 mode; mode < 4; ++mode) {
+            model.claimInvalid(0, 0, 1, mode);
+        }
+        assertEq(model.rejected(TimeLockMerkleDropH11.InvalidProof.selector), 4);
+        model.claimValid(0, 0, 0);
+        model.claimValid(0, 1, 1);
+        model.claimInvalid(0, 1, 2, 0); // AlreadyClaimed must win over InvalidProof.
+        model.claimValid(1, 0, 1); // free index, used leaf
         model.advanceTime(1, 0); // last eligible second
-        model.claimValid(15, 2);
+        model.claimValid(15, 8, 2); // the odd tail
         model.sweepAsOwner(0);
         model.advanceTime(2, 0); // exact expiry
-        model.claimValid(1, 0);
-        model.claimInvalid(0, 1); // DropExpired must win over duplicate and invalid proof.
+        model.claimValid(1, 1, 0);
+        model.claimInvalid(0, 1, 1, 3); // DropExpired must win over duplicate and invalid proof.
         model.sweepAsOwner(3);
         model.sweepAsOwner(4);
         model.sweepAsOwner(5);
@@ -303,6 +366,7 @@ contract TimeLockMerkleDropH11ModelTest is Test {
         assertGt(model.rejected(TimeLockMerkleDropH11.DropExpired.selector), 0);
         assertGt(model.rejected(TimeLockMerkleDropH11.InvalidProof.selector), 0);
         assertGt(model.rejected(TimeLockMerkleDropH11.AlreadyClaimed.selector), 0);
+        assertGt(model.rejected(TimeLockMerkleDropH11.LeafAlreadyUsed.selector), 0);
         assertGt(model.rejected(TimeLockMerkleDropH11.NotOwner.selector), 0);
         assertGt(model.rejected(TimeLockMerkleDropH11.NotYetExpired.selector), 0);
         assertGt(model.rejected(TimeLockMerkleDropH11.InvalidRecipient.selector), 0);
@@ -310,7 +374,7 @@ contract TimeLockMerkleDropH11ModelTest is Test {
         assertGt(model.rejected(TimeLockMerkleDropH11.SweepFailed.selector), 0);
         invariant_exactOutcomesAndEligibleCallLiveness();
         invariant_nativeValueIsConservedAndRecipientsArePaidExactly();
-        invariant_allTrackedRecordsAndUnclaimedBitsMatchHistory();
+        invariant_allTrackedRecordsLeavesAndUnclaimedBitsMatchHistory();
         invariant_windowConstantsAndCodeDoNotChange();
     }
 }
@@ -320,15 +384,16 @@ contract TimeLockMerkleDropH11ModelTest is Test {
 /// forge-config: default.invariant.depth = 128
 contract TimeLockMerkleDropH11OpenWindowModelTest is TimeLockMerkleDropH11ModelTest {
     function setUp() public override {
-        _setUp(1_798_689_600, false);
+        _setUp(1_798_689_600, false, false);
     }
 }
 
 /// @dev Start expired so every sequence exercises deposits, rejection recovery, and repeated sweeps.
+/// No claim can succeed here whatever the root, so this campaign runs the unmodified contract.
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 128
 contract TimeLockMerkleDropH11ExpiredModelTest is TimeLockMerkleDropH11ModelTest {
     function setUp() public override {
-        _setUp(1_798_776_000, false);
+        _setUp(1_798_776_000, false, true);
     }
 }
