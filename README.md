@@ -90,29 +90,42 @@ derived from a recipient is the requester's off-chain convention; the contract d
 
 ## What the proof check does and does not prove
 
-The interface is the one the brief specifies, and it has consequences the requester and anyone
-reading claim records should know. Each is pinned by a `test_documentedProperty_*` test.
+The interface is the one the brief specifies. `claim` adds two checks on top of
+`MerkleProof.verify`, and some properties of a caller-chosen leaf remain. Each is pinned by a test.
 
-1. **The root itself is a valid "leaf".** `MerkleProof.verify([], MERKLE_ROOT, MERKLE_ROOT)` is
-   true, so `claim(index, MERKLE_ROOT, [])` succeeds for anyone during the window, with no knowledge
-   of the tree. The root is public.
-2. **Any interior node is a valid "leaf"** with the remainder of the path. Once one claim is on
-   chain, its leaf and proof reveal several such nodes.
-3. **The leaf is not bound to the index or to the caller.** One valid leaf can claim any number of
-   unclaimed indexes, from any address, and a pending claim's leaf and proof can be copied from the
-   mempool and submitted first by someone else.
+Enforced on chain:
 
-So on chain, a claim proves only that *someone presented 32 bytes that fold to the root, first, for
-that index, inside the window*. It is not an access control. Because the vault pays nothing out, no
-funds are at risk, but claim records can be squatted.
+1. **No empty proof.** `MerkleProof.verify([], MERKLE_ROOT, leaf)` reduces to `leaf == MERKLE_ROOT`,
+   so the public root would otherwise be a valid "leaf" for anyone. `claim` reverts `InvalidProof`
+   on an empty proof (`verifyLeaf` stays the plain OpenZeppelin call and still returns true for the
+   root). **Consequence: a one-leaf tree cannot be claimed.** The odd-tail fold implies at least two
+   leaves. If the production tree has exactly one leaf, the requester must say so before launch.
+2. **Each leaf claims at most one index.** `claim` records every leaf it accepts, and a leaf that
+   was already used reverts `LeafAlreadyUsed` (`isLeafUsed(leaf)` reads that record). One published
+   `(leaf, proof)` can no longer be replayed across other indexes.
+
+Not enforced, because the fix needs the requester's leaf encoding:
+
+3. **The leaf is not bound to the index or to the caller.** The first caller to present an unused
+   valid leaf records it at whichever unclaimed index it picks, and is recorded as the claimant. A
+   pending claim's leaf and proof can be copied from the mempool and submitted first.
+4. **An interior node verifies as a "leaf"** with the rest of its path. A proof on chain reveals
+   such nodes. Each one can take one index, and only once.
+
+So on chain, a claim proves that *someone presented a not-yet-used leaf with a non-empty proof that
+folds to the root, first, for that index, inside the window*. It is not an access control. The vault
+pays nothing out, so no funds are at risk, but an index can still be squatted with a front-run or
+interior-node claim. Squatting one now costs one real or interior leaf, where before one leaf (or
+the root) could take every index.
 
 Whoever consumes the records (a site, an indexer, a later reward) must therefore accept a
 `DropClaimed` event or `claimRecord` only when its `leaf` is the leaf the published tree assigns to
 that `index`, and, if leaves commit to an address, when `claimant` is that address. The leaf is
-stored and emitted for exactly this check. A squatted index cannot be re-claimed on chain; if that
-matters, the fix is a different interface (the contract derives the leaf from `index` and
-`msg.sender` itself), which changes the brief and needs the requester's leaf encoding. It was not
-done here.
+stored and emitted for exactly this check. A squatted index cannot be claimed again on chain. The
+full fix is for `claim` to derive the leaf from `index` and `msg.sender` (for example
+`keccak256(bytes.concat(keccak256(abi.encode(index, account))))`). That only works if the
+production root was built with that same encoding, and the brief does not give it, so it was not
+done. It is an open question for the requester.
 
 ## Owner, powers and trust
 
@@ -164,14 +177,14 @@ submodule is needed. The tests read no environment variable, use no `ffi` and no
 
 | File | Covers |
 | --- | --- |
-| `test/TimeLockMerkleDropH11.t.sol` | constants, constructor at any time and from any deployer, CREATE2 deployment and runtime limits, absence of pause/upgrade/token/ownership functions, window boundaries, claims at `UNLOCK_AT - 1`, `UNLOCK_AT`, `EXPIRES_AT - 1`, `EXPIRES_AT`, duplicates, invalid proofs, order of checks, bitmap and record packing, odd-tail trees of 1 to 33 leaves, agreement of `verifyLeaf` with `MerkleProof.verify`, the documented properties |
+| `test/TimeLockMerkleDropH11.t.sol` | constants, constructor at any time and from any deployer, CREATE2 deployment and runtime limits, absence of pause/upgrade/token/ownership functions, window boundaries, claims at `UNLOCK_AT - 1`, `UNLOCK_AT`, `EXPIRES_AT - 1`, `EXPIRES_AT`, duplicates, invalid proofs, empty-proof refusal (root as leaf, one-leaf tree), one index per leaf, order of checks, bitmap and record packing, odd-tail trees of 2 to 33 leaves, agreement of `verifyLeaf` with `MerkleProof.verify`, the documented properties |
 | `test/TimeLockMerkleDropH11.Sweep.t.sol` | deposits, time gate and owner gate of the sweep, recipients, empty vault, refusing recipient, forced ETH, reentrancy by the owner, independence from claim records |
 | `test/TimeLockMerkleDropH11.Invariant.t.sol` | random sequences of time jumps, claims, deposits and sweeps: ETH conserved, nothing leaves before expiry or to a stranger, claims only in the window and once per index, records never change |
 
 **How the tests reach a valid claim.** The preimages of the production root are the requester's and
 are not in this repository, so no test can build a multi-level proof for it. The tests therefore use
 two instances: the contract exactly as shipped (time gates, sweep, rejection of foreign proofs, and
-the root-as-leaf claim), and the *same creation bytecode with only the 32-byte root swapped* for the
+refusal of the root as a leaf), and the *same creation bytecode with only the 32-byte root swapped* for the
 root of a tree built in the test, through which real odd-tail proofs are exercised.
 `test_patchedInstanceIsTheShippedBytecodeWithOnlyTheRootSwapped` proves the two differ in nothing
 else. No recipient's real proof for the production root has been run against the contract; the

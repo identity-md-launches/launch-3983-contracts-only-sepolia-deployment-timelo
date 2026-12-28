@@ -18,10 +18,11 @@ import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 /// window. The only privileged function is `sweepAfterExpiry`, and its owner is the fixed address
 /// `OWNER`, never the deployer.
 ///
-/// The leaf is an opaque `bytes32` chosen by the caller, as the brief specifies. It is bound on
-/// chain neither to `index` nor to `msg.sender`, and `MerkleProof.verify` accepts every node of the
-/// tree as a "leaf", the root itself with an empty proof included. See the README ("What the proof
-/// check does and does not prove") before relying on a claim record.
+/// The leaf is an opaque `bytes32` chosen by the caller, as the brief specifies. `claim` refuses an
+/// empty proof (so the public root is never a claimable leaf) and lets each leaf claim at most one
+/// index. The leaf is still bound on chain neither to `index` nor to `msg.sender`, and an interior
+/// node with the rest of its path still verifies. See the README ("What the proof check does and
+/// does not prove") before relying on a claim record.
 contract TimeLockMerkleDropH11 is ReentrancyGuard {
     using BitMaps for BitMaps.BitMap;
 
@@ -54,6 +55,9 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
 
     mapping(uint256 index => ClaimRecord record) private _records;
 
+    /// @dev Leaves already used by a claim: each leaf claims at most one index.
+    mapping(bytes32 leaf => bool used) private _leafUsed;
+
     /// @notice An index was claimed.
     event DropClaimed(
         uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
@@ -71,7 +75,9 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
     error DropExpired();
     /// @notice The index already has a claim.
     error AlreadyClaimed();
-    /// @notice The leaf and proof do not fold to `MERKLE_ROOT`.
+    /// @notice The leaf was already used to claim an index.
+    error LeafAlreadyUsed();
+    /// @notice The proof is empty, or the leaf and proof do not fold to `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice `sweepAfterExpiry` was called by someone other than `OWNER`.
     error NotOwner();
@@ -99,9 +105,13 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (_claimed.get(index)) revert AlreadyClaimed();
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (_leafUsed[leaf]) revert LeafAlreadyUsed();
+        // An empty proof would accept the public root itself as a leaf (verify reduces to
+        // leaf == MERKLE_ROOT), so a claim needs at least one sibling: a tree of >= 2 leaves.
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         _claimed.set(index);
+        _leafUsed[leaf] = true;
         // Cannot truncate: block.timestamp < EXPIRES_AT, itself a uint64, was checked above.
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 claimedAt = uint64(block.timestamp);
@@ -158,6 +168,11 @@ contract TimeLockMerkleDropH11 is ReentrancyGuard {
     function claimRecord(uint256 index) external view returns (address claimant, bytes32 leaf, uint64 claimedAt) {
         ClaimRecord storage record = _records[index];
         return (record.claimant, record.leaf, record.claimedAt);
+    }
+
+    /// @notice Whether `leaf` has already been used by a claim.
+    function isLeafUsed(bytes32 leaf) external view returns (bool) {
+        return _leafUsed[leaf];
     }
 
     /// @notice Whether `leaf` and `proof` fold to `MERKLE_ROOT`, at any time and for any caller.

@@ -402,7 +402,8 @@ contract TimeLockMerkleDropH11Test is DropFixture {
     function testFuzz_oddTailTreesOfAnySizeVerifyAndClaim(uint256 size, uint256 pick, uint256 salt, uint256 index)
         public
     {
-        size = bound(size, 1, 33);
+        // claim() needs a non-empty proof, so a claimable tree has at least two leaves.
+        size = bound(size, 2, 33);
         pick = bound(pick, 0, size - 1);
         bytes32[] memory tree = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
@@ -510,29 +511,46 @@ contract TimeLockMerkleDropH11Test is DropFixture {
 
     // ───────────── properties of the specified proof check (see README) ─────────────
 
-    /// @dev `MerkleProof.verify` accepts the root itself with an empty proof. On the shipped
-    /// instance this is also the only successful claim this suite can make.
-    function test_documentedProperty_rootWithEmptyProofVerifiesOnTheShippedInstance() public {
+    /// @dev `MerkleProof.verify` (and so `verifyLeaf`) accepts the root itself with an empty proof,
+    /// but `claim` refuses every empty proof, so the public root takes no index.
+    function test_rootWithEmptyProofVerifiesButCannotClaim() public {
         assertTrue(real.verifyLeaf(PRODUCTION_ROOT, _noProof()));
 
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(real));
-        emit TimeLockMerkleDropH11.DropClaimed(11, 42, alice, PRODUCTION_ROOT, UNLOCK_AT);
-        vm.prank(alice);
-        real.claim(42, PRODUCTION_ROOT, _noProof());
-        assertTrue(real.isClaimed(42));
-
+        for (uint256 i; i < 4; ++i) {
+            vm.prank(alice);
+            vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+            real.claim(i, PRODUCTION_ROOT, _noProof());
+            assertFalse(real.isClaimed(i));
+        }
         vm.warp(EXPIRES_AT - 1);
         vm.prank(bob);
-        real.claim(43, PRODUCTION_ROOT, _noProof());
-        (address claimant, bytes32 leaf, uint64 claimedAt) = real.claimRecord(43);
-        assertEq(claimant, bob);
-        assertEq(leaf, PRODUCTION_ROOT);
-        assertEq(claimedAt, EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        real.claim(type(uint256).max, PRODUCTION_ROOT, _noProof());
+        assertFalse(real.isLeafUsed(PRODUCTION_ROOT));
+    }
 
-        vm.prank(bob);
-        vm.expectRevert(TimeLockMerkleDropH11.AlreadyClaimed.selector);
-        real.claim(42, PRODUCTION_ROOT, _noProof());
+    /// @dev An empty proof is refused for any leaf and any index, including on the test tree.
+    function testFuzz_emptyProofNeverClaims(uint256 index, bytes32 leaf, address who) public {
+        vm.warp(UNLOCK_AT);
+        vm.prank(who);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        drop.claim(index, leaf, _noProof());
+        vm.prank(who);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        drop.claim(index, testRoot, _noProof());
+        assertFalse(drop.isClaimed(index));
+    }
+
+    /// @dev A one-leaf tree's root is its leaf, so its only proof is empty: it cannot be claimed.
+    function test_singleLeafTreeCannotBeClaimed() public {
+        bytes32[] memory tree = new bytes32[](1);
+        tree[0] = keccak256("only leaf");
+        TimeLockMerkleDropH11 single = _deployWithRoot(OddTailMerkle.root(tree));
+        assertTrue(single.verifyLeaf(tree[0], _noProof()));
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH11.InvalidProof.selector);
+        single.claim(0, tree[0], _noProof());
     }
 
     /// @dev An interior node of the tree verifies as a "leaf" with the rest of the path.
@@ -550,15 +568,46 @@ contract TimeLockMerkleDropH11Test is DropFixture {
         assertEq(leaf, interior);
     }
 
-    /// @dev The leaf is bound on chain to neither the index nor the caller.
-    function test_documentedProperty_leafIsNotBoundToIndexOrCaller() public {
+    /// @dev A leaf claims at most one index: a published (leaf, proof) cannot take any other.
+    function test_usedLeafCannotTakeAnotherIndex() public {
         vm.warp(UNLOCK_AT);
+        assertFalse(drop.isLeafUsed(leaves[0]));
         _claimAs(alice, 100, 0);
-        _claimAs(bob, 101, 0);
+        assertTrue(drop.isLeafUsed(leaves[0]));
+
+        bytes32[] memory proof = _proof(0);
+        vm.prank(bob);
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyUsed.selector);
+        drop.claim(101, leaves[0], proof);
+        assertFalse(drop.isClaimed(101));
+
+        // Another leaf still claims index 101, and the first record is untouched.
+        _claimAs(bob, 101, 1);
         (address first, bytes32 firstLeaf,) = drop.claimRecord(100);
-        (address second, bytes32 secondLeaf,) = drop.claimRecord(101);
         assertEq(first, alice);
-        assertEq(second, bob);
-        assertEq(firstLeaf, secondLeaf);
+        assertEq(firstLeaf, leaves[0]);
+    }
+
+    /// @dev Fuzz: once a leaf is used, no caller can use it again at any index in the window.
+    function testFuzz_usedLeafNeverClaimsAgain(uint256 first, uint256 second, address who, uint256 pick) public {
+        vm.assume(first != second);
+        pick = bound(pick, 0, leaves.length - 1);
+        vm.warp(UNLOCK_AT);
+        _claimAs(alice, first, pick);
+        bytes32[] memory proof = _proof(pick);
+        vm.prank(who);
+        vm.expectRevert(TimeLockMerkleDropH11.LeafAlreadyUsed.selector);
+        drop.claim(second, leaves[pick], proof);
+        assertFalse(drop.isClaimed(second));
+    }
+
+    /// @dev Still true: the leaf is not bound to the caller. Whoever presents an unused leaf first
+    /// is recorded as its claimant (see README).
+    function test_documentedProperty_leafIsNotBoundToCaller() public {
+        vm.warp(UNLOCK_AT);
+        _claimAs(bob, 100, 0);
+        (address claimant, bytes32 leaf,) = drop.claimRecord(100);
+        assertEq(claimant, bob);
+        assertEq(leaf, leaves[0]);
     }
 }
