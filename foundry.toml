@@ -1,0 +1,27 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+# The brief asks for a Solidity 0.8.24 contract; the source pragma is exactly 0.8.24.
+solc = "0.8.24"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+# The launch compares deployed bytes without the metadata hash.
+bytecode_hash = "none"
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
+
+[fuzz]
+runs = 256
+
+[invariant]
+runs = 32
+depth = 96
+fail_on_revert = false
+
+[fmt]
+line_length = 120
