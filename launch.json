@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH11",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH11 (TLMD11) is the standalone Sepolia vault for Hour 11 of the Secret Santa drop. It takes no constructor arguments: the Merkle root, claim window and owner are constants in code, and the constructor reads no timestamp. It records one claim per index from 2026-12-31T04:00:00Z (1798689600) inclusive until 2027-01-01T04:00:00Z (1798776000) exclusive. A claim needs a non-empty proof that folds to the root, and each leaf can claim only one index. Claims charge no fees and mint or transfer no assets. The owner is the fixed address 0x293a101C65A367263141E0F354f1c6fCD190CEf3, never the factory; it cannot be transferred or renounced. Only the owner can sweep any ETH balance, and only at or after expiry. There is no pause, proxy or token."
+}
